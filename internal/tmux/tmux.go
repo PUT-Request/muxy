@@ -3,6 +3,7 @@ package tmux
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -33,9 +34,13 @@ func (m Manager) Exists(session string) bool {
 	return cmd.Run() == nil
 }
 
-// New creates a detached session running the harness binary.
-func (m Manager) New(session string, cols, rows int, binary string, args []string, env map[string]string) error {
+// New creates a detached session running the harness binary in workDir
+// (server-side absolute path; empty means tmux default).
+func (m Manager) New(session string, cols, rows int, workDir, binary string, args []string, env map[string]string) error {
 	tmuxArgs := []string{"new-session", "-d", "-s", session, "-x", itoa(cols), "-y", itoa(rows)}
+	if workDir != "" {
+		tmuxArgs = append(tmuxArgs, "-c", workDir)
+	}
 	cmd := exec.Command(m.Bin, append(tmuxArgs, append([]string{binary}, args...)...)...)
 	cmd.Env = environWith(env)
 	out, err := cmd.CombinedOutput()
@@ -45,8 +50,7 @@ func (m Manager) New(session string, cols, rows int, binary string, args []strin
 	return nil
 }
 
-// Kill destroys the session. Missing session is not an error when
-// ignoreMissing is set.
+// Kill destroys the session, or reports "no such session".
 func (m Manager) Kill(session string) error {
 	out, err := m.run("kill-session", "-t", session)
 	if err != nil && strings.Contains(out, "can't find session") {
@@ -97,17 +101,39 @@ func itoa(n int) string {
 }
 
 func environWith(extra map[string]string) []string {
-	// Start from a minimal sane env; tmux needs TERM at least.
-	env := []string{}
-	for _, kv := range []string{"PATH", "HOME", "TERM", "LANG", "LC_ALL", "SHELL"} {
-		for _, e := range splitEnviron() {
-			if strings.HasPrefix(e, kv+"=") {
-				env = append(env, e)
-			}
+	// Full login-ish environment: harness CLIs (node scripts, shims) often
+	// need PATH/HOME/LANG etc. Start from the daemon's own env.
+	env := os.Environ()
+	seen := map[string]bool{}
+	for _, kv := range env {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			seen[k] = true
 		}
 	}
 	for k, v := range extra {
-		env = append(env, k+"="+v)
+		if k == "PATH" {
+			// PATH is additive: prepend extras so interpreters
+			// (node, python, ...) resolve inside tmux sessions.
+			for i, kv := range env {
+				if kk, old, ok := strings.Cut(kv, "="); ok && kk == "PATH" {
+					env[i] = "PATH=" + v + ":" + old
+					seen[k] = true
+				}
+			}
+			if !seen[k] {
+				env = append(env, "PATH="+v)
+			}
+			continue
+		}
+		if seen[k] {
+			for i, kv := range env {
+				if kk, _, ok := strings.Cut(kv, "="); ok && kk == k {
+					env[i] = k + "=" + v
+				}
+			}
+		} else {
+			env = append(env, k+"="+v)
+		}
 	}
 	return env
 }

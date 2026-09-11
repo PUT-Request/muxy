@@ -37,6 +37,7 @@ type Hello struct {
 	Action      string   `json:"action"` // create|connect|delete|list
 	Session     string   `json:"session,omitempty"`
 	Harness     string   `json:"harness,omitempty"`
+	WorkDir     string   `json:"workdir,omitempty"`
 	HarnessArgs []string `json:"harness_args,omitempty"`
 	Cols        int      `json:"cols,omitempty"`
 	Rows        int      `json:"rows,omitempty"`

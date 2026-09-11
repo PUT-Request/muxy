@@ -1,0 +1,30 @@
+# Binaries
+muxy
+/muxy
+*.exe
+*.test
+*.out
+
+# Build / dist
+dist/
+bin/
+
+# Local configs with secrets (hashes, fingerprints, host addresses)
+/etc/
+*.pem
+*.key
+config.yaml
+known_hosts.yaml
+!deploy/*.service
+!deploy/*.plist
+
+# Test / scratch dirs
+/tmp/muxy-e2e/
+.rawtest/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~

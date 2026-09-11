@@ -1,84 +1,84 @@
-# muxy — encrypted remote AI-agent sessions over tmux
+# muxy
 
-Single Go binary. Daemon per host over TLS 1.3 + password (bcrypt) + TOFU cert pinning.
-Sessions are tmux sessions each running one AI harness (`pi`, `codex`, `claude`...).
-Detach with `Ctrl-]` — the tmux session keeps running.
+SSH-like remote sessions for AI coding harnesses (`pi`, `codex`, `claude`).
+One daemon per host, TLS-encrypted, password auth, backed by `tmux` so
+sessions survive disconnects.
+
+```sh
+muxy create desktop pi-1 /root/projects/bot   # create + attach
+muxy connect desktop pi-1                      # re-attach
+muxy list desktop                              # list sessions
+muxy delete desktop pi-1                       # kill session
+```
+
+Detach with `Ctrl-]` — the session keeps running on the host.
 
 ## Install
 
+Requires Go 1.24+ to build, and `tmux` on every host.
+
 ```sh
-cd /Users/easonli/sideprojects/muxy
 go build -o muxy .
-sudo cp muxy /usr/local/bin/muxy
+cp muxy /usr/local/bin/muxy        # sudo if needed
 ```
 
-Requires `tmux` on every daemon host.
+## Host setup
 
-## Host setup (on `desktop`)
+On each host (e.g. `desktop`):
 
 ```sh
-sudo muxy setup [--port 7222] [--tmux /usr/bin/tmux]
+sudo muxy setup                    # password, TLS cert, /etc/muxy/config.yaml
+sudo muxy daemon                   # or deploy/muxy.service via systemd
 ```
 
-- Prompts for a password twice (min 8 chars), stores only a bcrypt hash.
-- Generates a self-signed ECDSA cert (`/etc/muxy/cert.pem`) unless present.
-- Writes `/etc/muxy/config.yaml` (0600). Edit `harnesses:` there — the map is
-  **manual**: name → binary path + default args:
+`setup` prompts for a password (stored as bcrypt hash only), generates a
+self-signed cert, and validates `tmux` + harness binaries. Harness
+name → binary mappings live in `/etc/muxy/config.yaml`:
 
 ```yaml
 harnesses:
-  pi:     { binary: /usr/local/bin/pi }
-  codex:  { binary: /opt/homebrew/bin/codex }
-  claude: { binary: /usr/local/bin/claude, args: [--dangerously-skip-permissions] }
+  pi:     { binary: /root/.nvm/versions/node/v24.21.0/bin/pi }
+  codex:  { binary: /usr/local/bin/codex }
 ```
 
-- Prints the cert SHA256 fingerprint for client pairing.
-
-Run the server:
+## Client usage
 
 ```sh
-sudo muxy daemon        # or via systemd/launchd (see deploy/)
+muxy add-host desktop 192.168.1.50
+muxy create desktop pi-1                        # harness inferred from pi-*
+muxy create desktop pi-1 /root/projects/bot    # run in a host directory
+muxy create desktop scratch --harness pi -- --model opus
+muxy connect desktop pi-1
+muxy list desktop
+muxy delete desktop pi-1
 ```
 
-## Client usage (on your laptop)
+- Password is prompted every time (never in argv/env/logs).
+- First connect shows the server cert fingerprint — verify, accept once,
+  it's pinned in `~/.config/muxy/known_hosts.yaml`.
+- `muxy create --no-attach` creates in the background without attaching.
 
-```sh
-muxy add-host desktop 192.168.1.50        # alias -> addr (port defaults 7222)
+## Security
 
-muxy create desktop pi-1 --harness pi     # create + attach (password prompt)
-muxy create desktop pi-1                  # shorthand: prefix `pi` inferred
-muxy create desktop scratch --harness pi -- --model opus   # extra harness args
-muxy connect desktop pi-1                 # re-attach (errors if missing)
-muxy list desktop                         # SESSION HARNESS ATTACHED CREATED
-muxy delete desktop pi-1                  # confirm; -f to skip
-```
-
-- Password is prompted every time (no echo, never in argv/env/logs).
-- First connect shows the server fingerprint — verify against `muxy setup`
-  output, answer `y` to pin it in `~/.config/muxy/known_hosts.yaml`.
-- A fingerprint change later aborts with MITM warning.
-- `Ctrl-]` detaches, session keeps running. Window resizes are forwarded.
-
-## Config locations
-
-- Server: `/etc/muxy/config.yaml` (+ `cert.pem`, `key.pem`), 0600.
-- Client: `~/.config/muxy/config.yaml` (aliases), `known_hosts.yaml` (pins).
-- Flags: `--config` (server path), `--client-config`, `--port` on setup.
-
-## Security model
-
-- TLS 1.3, self-signed ECDSA P-256, TOFU pin (SSH-style).
-- Password inside TLS only, bcrypt-verified, rate-limited (5 fails → 30s lockout/IP).
+- TLS 1.3, self-signed cert, TOFU pinning (SSH-style). Fingerprint change
+  aborts with a warning.
+- Password sent inside TLS only, bcrypt-verified, rate-limited
+  (5 fails → 30s lockout per IP).
 - Session names validated; tmux invoked via argv (no shell).
 
-## Deploy
+## Layout
 
-- `deploy/muxy.service` — systemd unit (Linux).
-- `deploy/com.muxy.daemon.plist` — launchd (macOS).
-- Daemon restarts are safe: tmux sessions survive, `connect` re-attaches.
+- `cmd/` — CLI (`setup`, `daemon`, `create`, `connect`, `list`, `delete`)
+- `internal/daemon` — TLS server, auth, tmux bridging
+- `internal/client` — dial, TOFU, raw-terminal attach
+- `internal/proto` — frame protocol (JSON hello + PTY byte stream)
+- `internal/tmux` — tmux argv wrapper
+- `internal/auth` — bcrypt + lockout tracker
+- `internal/tlscert` — self-signed cert generation
+- `deploy/` — systemd unit + launchd plist
 
 ## Dev
 
 ```sh
-go build ./... && go vet ./... && go test ./...
+go vet ./... && go test ./...
 ```

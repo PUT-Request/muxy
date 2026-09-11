@@ -8,6 +8,8 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -92,11 +94,9 @@ func (s *Server) handle(conn net.Conn) {
 		return
 	}
 	pw := hello.Password
+	// Clear the secret from the decoded struct right after copying.
 	hello.Password = ""
 	if !auth.VerifyPassword(s.cfg.PasswordHash, pw) {
-		for i := range pw {
-			_ = i
-		}
 		s.tracker.Fail(ip)
 		_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: "invalid password"})
 		return
@@ -145,6 +145,7 @@ func (s *Server) handleAttach(conn net.Conn, hello proto.Hello) {
 			for k := range s.cfg.Harnesses {
 				names = append(names, k)
 			}
+			sort.Strings(names)
 			_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("unknown harness %q (known: %s)", hello.Harness, strings.Join(names, ", "))})
 			return
 		}
@@ -159,8 +160,20 @@ func (s *Server) handleAttach(conn net.Conn, hello proto.Hello) {
 		if rows <= 0 {
 			rows = 24
 		}
+		if hello.WorkDir != "" {
+			if !filepath.IsAbs(hello.WorkDir) {
+				_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("workdir %q must be an absolute server-side path", hello.WorkDir)})
+				return
+			}
+			fi, err := os.Stat(hello.WorkDir)
+			if err != nil || !fi.IsDir() {
+				_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("workdir %q: no such directory on host", hello.WorkDir)})
+				return
+			}
+		}
 		args := append(append([]string{}, h.Args...), hello.HarnessArgs...)
-		if err := s.mgr.New(hello.Session, cols, rows, h.Binary, args, h.Env); err != nil {
+		if err := s.mgr.New(hello.Session, cols, rows, hello.WorkDir, h.Binary, args, h.Env); err != nil {
+			log.Printf("create session %q: %v", hello.Session, err)
 			_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: err.Error()})
 			return
 		}

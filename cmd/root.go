@@ -5,14 +5,14 @@ import (
 )
 
 var (
-	cfgFile     string
-	clientCfg   string
-	showVersion = "dev"
+	cfgFile   string
+	clientCfg string
 )
 
 var rootCmd = &cobra.Command{
-	Use:   "muxy",
-	Short: "muxy — encrypted remote AI-agent sessions over tmux",
+	Use:     "muxy",
+	Version: "0.1.0",
+	Short:   "muxy — encrypted remote AI-agent sessions over tmux",
 	Long: `muxy manages remote AI CLI harnesses (pi, codex, claude, ...) over
 an end-to-end encrypted TLS channel, backed by tmux sessions.
 

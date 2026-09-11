@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -98,16 +99,31 @@ func runSetup(port int, tmuxBin string) error {
 	cfg.TmuxBin = tmuxPath
 
 	// Validate harness binaries (warn only — user edits config.yaml manually).
+	// Resolved absolute paths are written back so the daemon doesn't depend
+	// on the invoking shell's PATH (e.g. nvm shims under systemd).
 	fmt.Println("\nValidating harnesses (edit binary paths in config afterwards):")
-	for name, h := range cfg.Harnesses {
+	sorted := make([]string, 0, len(cfg.Harnesses))
+	for name := range cfg.Harnesses {
+		sorted = append(sorted, name)
+	}
+	sort.Strings(sorted)
+	for _, name := range sorted {
+		h := cfg.Harnesses[name]
 		if p, err := resolveBin(h.Binary); err != nil {
 			fmt.Printf("  [miss] %-8s %s (not on PATH — set full path in %s)\n", name, h.Binary, path)
 		} else {
 			fmt.Printf("  [ok]   %-8s %s\n", name, p)
+			if p != h.Binary {
+				h.Binary = p
+				cfg.Harnesses[name] = h
+			}
 		}
 	}
 
 	// TLS cert.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create config dir: %w", err)
+	}
 	if _, err := os.Stat(cfg.CertFile); os.IsNotExist(err) {
 		fmt.Println("\nGenerating self-signed TLS certificate...")
 		if err := tlscert.Generate(cfg.CertFile, cfg.KeyFile); err != nil {

@@ -20,55 +20,58 @@ func clientPath() (string, error) {
 	return config.DefaultClientPath()
 }
 
-func loadClient() (*config.ClientConfig, string, error) {
+func loadClient() (*config.ClientConfig, error) {
 	path, err := clientPath()
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	cfg, err := config.LoadClientConfig(path)
-	if err != nil {
-		return nil, "", err
-	}
-	return cfg, path, nil
+	return config.LoadClientConfig(path)
 }
 
 func newCreateCmd() *cobra.Command {
 	var harness string
 	var noAttach bool
 	cmd := &cobra.Command{
-		Use:   "create <host> <session> [--harness NAME] [-- <harness-args...>]",
+		Use:   "create <host> <session> [workdir] [--harness NAME] [-- <harness-args...>]",
 		Short: "Create a harness session on a host and attach",
-		Args:  cobra.MinimumNArgs(2),
+		Long: `Create a tmux session running a harness, optionally in a server-side
+working directory, and attach.
+
+  muxy create desktop pi-1 --harness pi
+  muxy create desktop pi-1 /root/projects/bot`,
+		Args: cobra.RangeArgs(2, 3),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			host, session := args[0], args[1]
-			extra, _ := extraArgs(cmd, args)
-			return runCreate(host, session, harness, extra, noAttach)
+			var workdir string
+			if len(args) > 2 {
+				workdir = args[2]
+			}
+			extra := extraArgs()
+			return runCreate(host, session, workdir, harness, extra, noAttach)
 		},
 	}
 	cmd.Flags().StringVar(&harness, "harness", "", "harness name from server config (default: prefix before first '-' in session)")
 	cmd.Flags().BoolVar(&noAttach, "no-attach", false, "create detached, do not attach")
-	// Allow `-- harness args` passthrough.
-	cmd.FParseErrWhitelist.UnknownFlags = true
 	return cmd
 }
 
-// extraArgs returns argv after `--`.
-func extraArgs(cmd *cobra.Command, args []string) ([]string, bool) {
+// extraArgs returns argv after `--` (harness passthrough).
+func extraArgs() []string {
 	// Cobra strips `--`; recover from os.Args.
 	raw := os.Args
 	for i, a := range raw {
 		if a == "--" && i+1 < len(raw) {
-			return raw[i+1:], true
+			return raw[i+1:]
 		}
 	}
-	return nil, false
+	return nil
 }
 
-func runCreate(host, session, harness string, extra []string, noAttach bool) error {
+func runCreate(host, session, workdir, harness string, extra []string, noAttach bool) error {
 	if err := tmux.ValidateName(session); err != nil {
 		return err
 	}
-	cfg, _, err := loadClient()
+	cfg, err := loadClient()
 	if err != nil {
 		return err
 	}
@@ -87,7 +90,7 @@ func runCreate(host, session, harness string, extra []string, noAttach bool) err
 	}
 	cols, rows, termEnv := client.TermSize()
 	hello := proto.Hello{
-		Action: "create", Session: session, Harness: harness,
+		Action: "create", Session: session, Harness: harness, WorkDir: workdir,
 		HarnessArgs: extra, Cols: cols, Rows: rows, Term: termEnv,
 	}
 	conn, _, err := client.Dial(addr, pw, hello)
@@ -96,10 +99,11 @@ func runCreate(host, session, harness string, extra []string, noAttach bool) err
 		return err
 	}
 	defer conn.Close()
-	fmt.Printf("Created %s on %s (harness %s). Ctrl-] to detach.\n", session, host, harness)
 	if noAttach {
+		fmt.Printf("Created %s on %s (harness %s, detached).\n", session, host, harness)
 		return nil
 	}
+	fmt.Printf("Created %s on %s (harness %s). Ctrl-] to detach.\n", session, host, harness)
 	return client.Attach(conn)
 }
 
@@ -113,7 +117,7 @@ func newConnectCmd() *cobra.Command {
 			if err := tmux.ValidateName(session); err != nil {
 				return err
 			}
-			cfg, _, err := loadClient()
+			cfg, err := loadClient()
 			if err != nil {
 				return err
 			}
@@ -151,13 +155,15 @@ func newDeleteCmd() *cobra.Command {
 			if !force {
 				fmt.Printf("Delete session %q on %s? [y/N] ", session, host)
 				var ans string
-				fmt.Scanln(&ans)
+				if _, err := fmt.Scanln(&ans); err != nil {
+					return fmt.Errorf("aborted")
+				}
 				ans = strings.TrimSpace(strings.ToLower(ans))
 				if ans != "y" && ans != "yes" {
 					return fmt.Errorf("aborted")
 				}
 			}
-			cfg, _, err := loadClient()
+			cfg, err := loadClient()
 			if err != nil {
 				return err
 			}
@@ -187,7 +193,7 @@ func newListCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			host := args[0]
-			cfg, _, err := loadClient()
+			cfg, err := loadClient()
 			if err != nil {
 				return err
 			}
