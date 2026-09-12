@@ -1,0 +1,22 @@
+# Caddy example: muxy WebSocket upstream (NOT deployed — copy and adapt).
+#
+#   you --wss--> Caddy (real cert) --https--> muxy daemon :7223 (self-signed)
+#
+# Daemon side: ws_listen: ":7223" in /etc/muxy/config.yaml (default).
+# Client side: muxy add-host desktop-remote --url wss://muxy.example.com/muxy
+
+muxy.example.com {
+	# Long timeouts: sessions idle like SSH. Ping every 20s keeps it alive.
+	reverse_proxy 127.0.0.1:7223 {
+		transport http {
+			tls
+			tls_insecure_skip_verify
+			# No compression: muxy disables permessage-deflate for latency.
+			# Keepalive + idle timeouts:
+			dial_timeout 10s
+			response_header_timeout 0s
+		}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Real-IP {remote_host}
+	}
+}

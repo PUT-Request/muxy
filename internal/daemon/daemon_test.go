@@ -1,16 +1,21 @@
 package daemon
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"muxy/internal/auth"
 	"muxy/internal/config"
+	"muxy/internal/frameconn"
 	"muxy/internal/proto"
 	"muxy/internal/tlscert"
 	"muxy/internal/tmux"
@@ -54,7 +59,7 @@ func testServer(t *testing.T, harnessBin string, harnessArgs []string) (addr str
 			if err != nil {
 				return
 			}
-			go s.handle(conn)
+			go s.handleConn(&frameconn.TCPConn{C: conn}, clientIP(conn))
 		}
 	}()
 	return ln.Addr().String(), func() {
@@ -176,5 +181,97 @@ func TestE2EListCreateDelete(t *testing.T) {
 	conn.Close()
 	if resp.OK {
 		t.Fatal("second delete should fail")
+	}
+}
+
+// TestE2EWebSocket runs the same lifecycle over the WS transport using an
+// httptest server with the daemon's WS handler and cert.
+func TestE2EWebSocket(t *testing.T) {
+	if _, err := os.Stat("/opt/homebrew/bin/tmux"); err != nil {
+		if _, err2 := os.Stat("/usr/bin/tmux"); err2 != nil {
+			t.Skip("tmux not installed")
+		}
+	}
+	dir := t.TempDir()
+	hash, err := auth.HashPassword("testpassword123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	certFile := dir + "/cert.pem"
+	keyFile := dir + "/key.pem"
+	if err := tlscert.Generate(certFile, keyFile); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.ServerConfig{
+		PasswordHash: hash,
+		CertFile:     certFile,
+		KeyFile:      keyFile,
+		WSPath:       "/muxy",
+		TmuxBin:      "tmux",
+		Harnesses:    map[string]config.Harness{"pi": {Binary: "/bin/sleep", Args: []string{"30"}}},
+		Auth:         config.AuthConfig{MaxAttempts: 5, LockoutSeconds: 30},
+	}
+	s := &Server{cfg: cfg, mgr: tmux.Manager{Bin: "tmux"}, tracker: auth.NewTracker(5, 30), meta: &metaStore{harness: map[string]string{}, created: map[string]time.Time{}}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wc, err := frameconn.AcceptWS(w, r)
+		if err != nil {
+			return
+		}
+		s.handleConn(wc, "127.0.0.1")
+	}))
+	defer srv.Close()
+	defer func() { _ = s.mgr.Kill("e2e-ws-1") }()
+
+	// Plain ws:// here: the unit under test is frame mapping + session
+	// logic, not TLS (covered by TCP tests + client TOFU tests).
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/muxy"
+	ctx := context.Background()
+
+	hello := func(action, session string) (frameconn.Conn, proto.HelloResp) {
+		t.Helper()
+		fc, err := frameconn.DialWS(ctx, wsURL, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := proto.Hello{Password: "testpassword123", Action: action, Session: session, Harness: "pi", Cols: 80, Rows: 24}
+		if err := fc.WriteJSON(ctx, proto.FHello, h); err != nil {
+			fc.Close()
+			t.Fatal(err)
+		}
+		var resp proto.HelloResp
+		if err := fc.ReadJSON(ctx, proto.FHelloResp, &resp); err != nil {
+			fc.Close()
+			t.Fatal(err)
+		}
+		return fc, resp
+	}
+
+	// Create.
+	fc, resp := hello("create", "e2e-ws-1")
+	if !resp.OK {
+		fc.Close()
+		t.Fatalf("create: %+v", resp)
+	}
+	_, _, _ = fc.ReadFrame(ctx)
+	_ = fc.WriteFrame(ctx, proto.FDetach, nil)
+	fc.Close()
+	time.Sleep(300 * time.Millisecond)
+	if !s.mgr.Exists("e2e-ws-1") {
+		t.Fatal("tmux session e2e-ws-1 should survive detach")
+	}
+
+	fc, resp = hello("list", "")
+	fc.Close()
+	if !resp.OK || len(resp.Sessions) != 1 || resp.Sessions[0].Name != "e2e-ws-1" {
+		t.Fatalf("list: %+v", resp)
+	}
+
+	fc, resp = hello("delete", "e2e-ws-1")
+	fc.Close()
+	if !resp.OK {
+		t.Fatalf("delete: %+v", resp)
+	}
+	if s.mgr.Exists("e2e-ws-1") {
+		t.Fatal("session should be gone")
 	}
 }

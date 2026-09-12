@@ -1,0 +1,44 @@
+# nginx example: muxy WebSocket upstream (NOT deployed — copy and adapt).
+#
+#   you --wss--> nginx (real cert) --https--> muxy daemon :7223 (self-signed)
+#
+# Client side: muxy add-host desktop-remote --url wss://muxy.example.com/muxy
+
+upstream muxy_ws {
+	server 127.0.0.1:7223;
+	# Upstream uses the daemon's self-signed cert:
+	# proxy_ssl_verify off;  # only for your own self-signed upstream
+}
+
+server {
+	listen 443 ssl;
+	server_name muxy.example.com;
+
+	# ssl_certificate ...;  # your real cert (Let's Encrypt etc.)
+	# ssl_certificate_key ...;
+
+	location = /healthz {
+		proxy_pass https://muxy_ws;
+		proxy_ssl_verify off;
+	}
+
+	location /muxy {
+		proxy_pass https://muxy_ws;
+		proxy_ssl_verify off;
+
+		# WebSocket upgrade:
+		proxy_http_version 1.1;
+		proxy_set_header Upgrade $http_upgrade;
+		proxy_set_header Connection "upgrade";
+
+		# Low latency: no buffering, long timeouts (idle SSH-like sessions).
+		proxy_buffering off;
+		proxy_request_buffering off;
+		proxy_read_timeout 1d;
+		proxy_send_timeout 1d;
+
+		proxy_set_header X-Forwarded-For $remote_addr;
+		proxy_set_header X-Real-IP $remote_addr;
+		proxy_set_header Host $host;
+	}
+}

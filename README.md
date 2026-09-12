@@ -58,6 +58,36 @@ muxy delete desktop pi-1
   it's pinned in `~/.config/muxy/known_hosts.yaml`.
 - `muxy create --no-attach` creates in the background without attaching.
 
+## Reverse proxy (WebSocket)
+
+The daemon also serves a WebSocket endpoint for HTTP reverse proxies
+(Caddy, nginx, Cloudflare). Raw TCP `:7222` keeps working alongside it.
+
+Server config adds:
+
+```yaml
+ws_listen: ":7223"   # WSS endpoint, same cert; "" disables
+ws_path: /muxy
+```
+
+Point your proxy at `https://<daemon>:7223/muxy` (self-signed upstream,
+skip-verify) and pair clients with the public URL:
+
+```sh
+muxy add-host desktop-remote --url wss://muxy.example.com/muxy
+muxy list desktop-remote
+muxy create desktop-remote pi-1 /root
+```
+
+- One muxy frame = one WS binary message. No compression (jitter),
+  PTY output coalesced in ~5ms windows, ping every 20s so proxies don't
+  idle-kill sessions. `GET /healthz` for proxy health checks.
+- Trust: system roots first (real proxy cert → no prompt), TOFU pin
+  fallback for direct `wss://` to the self-signed daemon.
+- Rate-limiting uses `X-Forwarded-For` when present.
+- See `deploy/Caddyfile.example` and `deploy/nginx-muxy.conf.example`.
+  TLS here is hop-by-hop: the proxy terminates the outer TLS.
+
 ## Security
 
 - TLS 1.3, self-signed cert, TOFU pinning (SSH-style). Fingerprint change
@@ -72,6 +102,8 @@ muxy delete desktop pi-1
 - `internal/daemon` — TLS server, auth, tmux bridging
 - `internal/client` — dial, TOFU, raw-terminal attach
 - `internal/proto` — frame protocol (JSON hello + PTY byte stream)
+- `internal/frameconn` — transport abstraction: raw TCP/TLS or WebSocket
+  (one muxy frame per WS binary message)
 - `internal/tmux` — tmux argv wrapper
 - `internal/auth` — bcrypt + lockout tracker
 - `internal/tlscert` — self-signed cert generation

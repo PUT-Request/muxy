@@ -25,22 +25,24 @@ func serverPath() string {
 
 func newSetupCmd() *cobra.Command {
 	var (
-		bindPort int
-		tmuxBin  string
+		bindPort   int
+		wsBindPort int
+		tmuxBin    string
 	)
 	cmd := &cobra.Command{
 		Use:   "setup",
 		Short: "Initialize this host: password, TLS cert, harness map",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runSetup(bindPort, tmuxBin)
+			return runSetup(bindPort, wsBindPort, tmuxBin)
 		},
 	}
-	cmd.Flags().IntVar(&bindPort, "port", config.DefaultPort, "daemon listen port")
+	cmd.Flags().IntVar(&bindPort, "port", config.DefaultPort, "daemon TCP listen port")
+	cmd.Flags().IntVar(&wsBindPort, "ws-port", config.DefaultWSPort, "daemon websocket listen port (0 to disable)")
 	cmd.Flags().StringVar(&tmuxBin, "tmux", "tmux", "path to tmux binary")
 	return cmd
 }
 
-func runSetup(port int, tmuxBin string) error {
+func runSetup(port, wsPort int, tmuxBin string) error {
 	path := serverPath()
 	dir := filepath.Dir(path)
 
@@ -83,6 +85,11 @@ func runSetup(port int, tmuxBin string) error {
 			"codex":  {Binary: "codex"},
 			"claude": {Binary: "claude"},
 		}
+	}
+	if wsPort == 0 {
+		cfg.WSListen = "" // disabled
+	} else if wsPort != config.DefaultWSPort {
+		cfg.WSListen = fmt.Sprintf(":%d", wsPort)
 	}
 	if port != config.DefaultPort {
 		cfg.Listen = fmt.Sprintf(":%d", port)

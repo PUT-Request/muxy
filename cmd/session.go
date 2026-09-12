@@ -83,8 +83,8 @@ func runCreate(host, session, workdir, harness string, extra []string, noAttach 
 			return fmt.Errorf("cannot infer harness from %q; pass --harness NAME (see server harnesses: in /etc/muxy/config.yaml)", session)
 		}
 	}
-	addr := client.Resolve(cfg, host)
-	pw, err := client.PromptPassword(fmt.Sprintf("Password for %s: ", addr))
+	target, isWS := client.ResolveHost(cfg, host)
+	pw, err := client.PromptPassword(fmt.Sprintf("Password for %s: ", target))
 	if err != nil {
 		return err
 	}
@@ -93,7 +93,7 @@ func runCreate(host, session, workdir, harness string, extra []string, noAttach 
 		Action: "create", Session: session, Harness: harness, WorkDir: workdir,
 		HarnessArgs: extra, Cols: cols, Rows: rows, Term: termEnv,
 	}
-	conn, _, err := client.Dial(addr, pw, hello)
+	conn, _, err := client.DialHost(target, isWS, pw, hello)
 	pw = ""
 	if err != nil {
 		return err
@@ -121,13 +121,13 @@ func newConnectCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			addr := client.Resolve(cfg, host)
-			pw, err := client.PromptPassword(fmt.Sprintf("Password for %s: ", addr))
+			target, isWS := client.ResolveHost(cfg, host)
+			pw, err := client.PromptPassword(fmt.Sprintf("Password for %s: ", target))
 			if err != nil {
 				return err
 			}
 			cols, rows, termEnv := client.TermSize()
-			conn, _, err := client.Dial(addr, pw, proto.Hello{
+			conn, _, err := client.DialHost(target, isWS, pw, proto.Hello{
 				Action: "connect", Session: session, Cols: cols, Rows: rows, Term: termEnv,
 			})
 			pw = ""
@@ -167,12 +167,12 @@ func newDeleteCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			addr := client.Resolve(cfg, host)
-			pw, err := client.PromptPassword(fmt.Sprintf("Password for %s: ", addr))
+			target, isWS := client.ResolveHost(cfg, host)
+			pw, err := client.PromptPassword(fmt.Sprintf("Password for %s: ", target))
 			if err != nil {
 				return err
 			}
-			conn, _, err := client.Dial(addr, pw, proto.Hello{Action: "delete", Session: session})
+			conn, _, err := client.DialHost(target, isWS, pw, proto.Hello{Action: "delete", Session: session})
 			pw = ""
 			if err != nil {
 				return err
@@ -197,12 +197,12 @@ func newListCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			addr := client.Resolve(cfg, host)
-			pw, err := client.PromptPassword(fmt.Sprintf("Password for %s: ", addr))
+			target, isWS := client.ResolveHost(cfg, host)
+			pw, err := client.PromptPassword(fmt.Sprintf("Password for %s: ", target))
 			if err != nil {
 				return err
 			}
-			conn, resp, err := client.Dial(addr, pw, proto.Hello{Action: "list"})
+			conn, resp, err := client.DialHost(target, isWS, pw, proto.Hello{Action: "list"})
 			pw = ""
 			if err != nil {
 				return err
@@ -226,12 +226,13 @@ func newListCmd() *cobra.Command {
 }
 
 func newAddHostCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "add-host <alias> <addr>",
+	var wsURL string
+	cmd := &cobra.Command{
+		Use:   "add-host <alias> <addr> [--url wss://host/muxy]",
 		Short: "Pin a host alias (e.g. muxy add-host desktop 192.168.1.50)",
-		Args:  cobra.ExactArgs(2),
+		Args:  cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			alias, addr := args[0], args[1]
+			alias := args[0]
 			path, err := clientPath()
 			if err != nil {
 				return err
@@ -240,13 +241,41 @@ func newAddHostCmd() *cobra.Command {
 			if err != nil {
 				cfg = &config.ClientConfig{Hosts: map[string]config.HostEntry{}, Defaults: config.DefaultsEntry{Port: config.DefaultPort}}
 			}
-			full := client.Resolve(cfg, addr)
-			cfg.Hosts[alias] = config.HostEntry{Addr: full}
+			if cfg.Hosts == nil {
+				cfg.Hosts = map[string]config.HostEntry{}
+			}
+			entry := cfg.Hosts[alias]
+			if wsURL != "" {
+				if !strings.HasPrefix(wsURL, "ws://") && !strings.HasPrefix(wsURL, "wss://") {
+					return fmt.Errorf("--url must start with ws:// or wss://")
+				}
+				entry.URL = wsURL
+				entry.Addr = ""
+			} else {
+				if len(args) < 2 {
+					return fmt.Errorf("usage: muxy add-host <alias> <addr> [--url wss://host/muxy]")
+				}
+				target, isWS := client.ResolveHost(cfg, args[1])
+				if isWS {
+					entry.URL = target
+					entry.Addr = ""
+				} else {
+					entry.Addr = target
+					entry.URL = ""
+				}
+			}
+			cfg.Hosts[alias] = entry
 			if err := config.SaveClientConfig(path, cfg); err != nil {
 				return err
 			}
-			fmt.Printf("Saved host %q -> %s in %s\n", alias, full, path)
+			if entry.URL != "" {
+				fmt.Printf("Saved host %q -> %s in %s\n", alias, entry.URL, path)
+			} else {
+				fmt.Printf("Saved host %q -> %s in %s\n", alias, entry.Addr, path)
+			}
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&wsURL, "url", "", "websocket URL for proxied hosts (ws:// or wss://)")
+	return cmd
 }

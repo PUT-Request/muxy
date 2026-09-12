@@ -13,6 +13,8 @@ import (
 const (
 	DefaultServerPath = "/etc/muxy/config.yaml"
 	DefaultPort       = 7222
+	DefaultWSPort     = 7223
+	DefaultWSPath     = "/muxy"
 )
 
 // Harness is one named AI CLI entry: binary path + default args + env.
@@ -25,6 +27,8 @@ type Harness struct {
 // ServerConfig lives system-wide at /etc/muxy/config.yaml (0600).
 type ServerConfig struct {
 	Listen       string             `yaml:"listen"`
+	WSListen     string             `yaml:"ws_listen"`
+	WSPath       string             `yaml:"ws_path"`
 	PasswordHash string             `yaml:"password_hash"`
 	CertFile     string             `yaml:"cert_file"`
 	KeyFile      string             `yaml:"key_file"`
@@ -45,7 +49,8 @@ type ClientConfig struct {
 }
 
 type HostEntry struct {
-	Addr string `yaml:"addr"`
+	Addr string `yaml:"addr,omitempty"`
+	URL  string `yaml:"url,omitempty"` // ws:// or wss:// for proxied hosts
 }
 
 type DefaultsEntry struct {
@@ -64,6 +69,8 @@ type KnownHostEntry struct {
 func DefaultServerConfig(dir string) ServerConfig {
 	return ServerConfig{
 		Listen:    fmt.Sprintf(":%d", DefaultPort),
+		WSListen:  fmt.Sprintf(":%d", DefaultWSPort),
+		WSPath:    DefaultWSPath,
 		CertFile:  filepath.Join(dir, "cert.pem"),
 		KeyFile:   filepath.Join(dir, "key.pem"),
 		TmuxBin:   "tmux",
@@ -89,6 +96,9 @@ func LoadServerConfig(path string) (*ServerConfig, error) {
 	}
 	if c.TmuxBin == "" {
 		c.TmuxBin = "tmux"
+	}
+	if c.WSPath == "" {
+		c.WSPath = DefaultWSPath
 	}
 	return &c, nil
 }

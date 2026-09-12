@@ -2,10 +2,12 @@
 package daemon
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +20,7 @@ import (
 
 	"muxy/internal/auth"
 	"muxy/internal/config"
+	"muxy/internal/frameconn"
 	"muxy/internal/proto"
 	"muxy/internal/tmux"
 )
@@ -62,14 +65,63 @@ func Run(cfg *config.ServerConfig) error {
 		return fmt.Errorf("listen %s: %w", cfg.Listen, err)
 	}
 	log.Printf("muxy daemon listening on %s", cfg.Listen)
+
+	// WebSocket front door for reverse proxies (same cert, one muxy
+	// frame per WS binary message). Empty WSListen disables it.
+	if cfg.WSListen != "" && cfg.WSListen != "-" {
+		go func() {
+			mux := http.NewServeMux()
+			mux.HandleFunc(cfg.WSPath, func(w http.ResponseWriter, r *http.Request) {
+				wc, err := frameconn.AcceptWS(w, r)
+				if err != nil {
+					return
+				}
+				wc.SetRemoteAddr(r.RemoteAddr)
+				// Ping so proxies don't idle-kill sessions.
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				go frameconn.PingLoop(ctx, wc, 20*time.Second)
+				s.handleConn(wc, forwardedIP(r))
+			})
+			mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("ok"))
+			})
+			srv := &http.Server{
+				Addr:              cfg.WSListen,
+				Handler:           mux,
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+			log.Printf("muxy websocket listening on %s%s", cfg.WSListen, cfg.WSPath)
+			if err := srv.ListenAndServeTLS(cfg.CertFile, cfg.KeyFile); err != nil && err != http.ErrServerClosed {
+				log.Printf("websocket listener: %v", err)
+			}
+		}()
+	}
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			log.Printf("accept: %v", err)
 			continue
 		}
-		go s.handle(conn)
+		go s.handleConn(&frameconn.TCPConn{C: conn}, clientIP(conn))
 	}
+}
+
+// forwardedIP prefers X-Forwarded-For (reverse proxy) for rate-limiting.
+func forwardedIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if i := strings.Index(xff, ","); i >= 0 {
+			xff = xff[:i]
+		}
+		if ip := strings.TrimSpace(xff); ip != "" {
+			return ip
+		}
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
 }
 
 func clientIP(conn net.Conn) string {
@@ -80,17 +132,17 @@ func clientIP(conn net.Conn) string {
 	return host
 }
 
-func (s *Server) handle(conn net.Conn) {
+func (s *Server) handleConn(conn frameconn.Conn, ip string) {
 	defer conn.Close()
-	ip := clientIP(conn)
+	ctx := context.Background()
 
 	if d, locked := s.tracker.Locked(ip); locked {
-		_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("too many failed attempts; try again in %s", d.Round(time.Second))})
+		_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("too many failed attempts; try again in %s", d.Round(time.Second))})
 		return
 	}
 
 	var hello proto.Hello
-	if err := proto.ReadJSON(conn, proto.FHello, &hello); err != nil {
+	if err := conn.ReadJSON(ctx, proto.FHello, &hello); err != nil {
 		return
 	}
 	pw := hello.Password
@@ -98,7 +150,7 @@ func (s *Server) handle(conn net.Conn) {
 	hello.Password = ""
 	if !auth.VerifyPassword(s.cfg.PasswordHash, pw) {
 		s.tracker.Fail(ip)
-		_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: "invalid password"})
+		_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: false, Error: "invalid password"})
 		return
 	}
 	s.tracker.Success(ip)
@@ -106,37 +158,38 @@ func (s *Server) handle(conn net.Conn) {
 	switch hello.Action {
 	case "list":
 		sessions := s.listSessions()
-		_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: true, Sessions: sessions})
+		_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: true, Sessions: sessions})
 	case "delete":
 		if err := tmux.ValidateName(hello.Session); err != nil {
-			_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: err.Error()})
+			_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: false, Error: err.Error()})
 			return
 		}
 		if !s.mgr.Exists(hello.Session) {
-			_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("no such session %q", hello.Session)})
+			_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("no such session %q", hello.Session)})
 			return
 		}
 		if err := s.mgr.Kill(hello.Session); err != nil {
-			_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: err.Error()})
+			_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: false, Error: err.Error()})
 			return
 		}
 		s.meta.forget(hello.Session)
-		_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: true})
+		_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: true})
 	case "create", "connect":
 		s.handleAttach(conn, hello)
 	default:
-		_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: "unknown action"})
+		_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: false, Error: "unknown action"})
 	}
 }
 
-func (s *Server) handleAttach(conn net.Conn, hello proto.Hello) {
+func (s *Server) handleAttach(conn frameconn.Conn, hello proto.Hello) {
+	ctx := context.Background()
 	if err := tmux.ValidateName(hello.Session); err != nil {
-		_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: err.Error()})
+		_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: false, Error: err.Error()})
 		return
 	}
 	if hello.Action == "create" {
 		if s.mgr.Exists(hello.Session) {
-			_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("session %q already exists (muxy connect %s or delete it first)", hello.Session, hello.Session)})
+			_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("session %q already exists (muxy connect %s or delete it first)", hello.Session, hello.Session)})
 			return
 		}
 		h, ok := s.cfg.Harnesses[hello.Harness]
@@ -146,11 +199,11 @@ func (s *Server) handleAttach(conn net.Conn, hello proto.Hello) {
 				names = append(names, k)
 			}
 			sort.Strings(names)
-			_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("unknown harness %q (known: %s)", hello.Harness, strings.Join(names, ", "))})
+			_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("unknown harness %q (known: %s)", hello.Harness, strings.Join(names, ", "))})
 			return
 		}
 		if h.Binary == "" {
-			_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("harness %q has no binary configured", hello.Harness)})
+			_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("harness %q has no binary configured", hello.Harness)})
 			return
 		}
 		cols, rows := hello.Cols, hello.Rows
@@ -162,42 +215,43 @@ func (s *Server) handleAttach(conn net.Conn, hello proto.Hello) {
 		}
 		if hello.WorkDir != "" {
 			if !filepath.IsAbs(hello.WorkDir) {
-				_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("workdir %q must be an absolute server-side path", hello.WorkDir)})
+				_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("workdir %q must be an absolute server-side path", hello.WorkDir)})
 				return
 			}
 			fi, err := os.Stat(hello.WorkDir)
 			if err != nil || !fi.IsDir() {
-				_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("workdir %q: no such directory on host", hello.WorkDir)})
+				_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("workdir %q: no such directory on host", hello.WorkDir)})
 				return
 			}
 		}
 		args := append(append([]string{}, h.Args...), hello.HarnessArgs...)
 		if err := s.mgr.New(hello.Session, cols, rows, hello.WorkDir, h.Binary, args, h.Env); err != nil {
 			log.Printf("create session %q: %v", hello.Session, err)
-			_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: err.Error()})
+			_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: false, Error: err.Error()})
 			return
 		}
 		s.meta.remember(hello.Session, hello.Harness)
 	} else {
 		if !s.mgr.Exists(hello.Session) {
-			_ = proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("no such session %q (muxy list to see sessions)", hello.Session)})
+			_ = conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: false, Error: fmt.Sprintf("no such session %q (muxy list to see sessions)", hello.Session)})
 			return
 		}
 	}
-	if err := proto.WriteJSON(conn, proto.FHelloResp, proto.HelloResp{OK: true}); err != nil {
+	if err := conn.WriteJSON(ctx, proto.FHelloResp, proto.HelloResp{OK: true}); err != nil {
 		return
 	}
 	s.bridge(conn, hello.Session, hello.Cols, hello.Rows)
 }
 
 // bridge spawns `tmux attach-session` under a server-side pty and pumps
-// bytes between the pty and the TLS connection.
-func (s *Server) bridge(conn net.Conn, session string, cols, rows int) {
+// bytes between the pty and the client connection (TCP or WebSocket).
+func (s *Server) bridge(conn frameconn.Conn, session string, cols, rows int) {
+	ctx := context.Background()
 	cmd := exec.Command(s.mgr.Bin, tmux.AttachArgs(session)...)
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
-		_ = proto.WriteFrame(conn, proto.FExit, []byte("failed to attach: "+err.Error()))
+		_ = conn.WriteFrame(ctx, proto.FExit, []byte("failed to attach: "+err.Error()))
 		return
 	}
 	defer func() {
@@ -211,20 +265,40 @@ func (s *Server) bridge(conn net.Conn, session string, cols, rows int) {
 
 	done := make(chan struct{}, 2)
 
-	// pty -> conn
+	// pty -> conn. Coalesce bursts: tmux can spray many small writes;
+	// batch them so WS sends fewer, fuller messages (latency win).
+	// A 5ms read deadline caps coalescing so typing stays snappy.
 	go func() {
 		defer func() { done <- struct{}{} }()
 		buf := make([]byte, 8*1024)
 		for {
 			n, err := ptmx.Read(buf)
 			if n > 0 {
-				if werr := proto.WriteFrame(conn, proto.FData, buf[:n]); werr != nil {
+				pending := append([]byte(nil), buf[:n]...)
+				// Opportunistically grab more output waiting in the pty.
+				if derr := ptmx.SetReadDeadline(time.Now().Add(5 * time.Millisecond)); derr == nil {
+					for len(pending) < 8*1024 {
+						m, rerr := ptmx.Read(buf)
+						if m > 0 {
+							pending = append(pending, buf[:m]...)
+						}
+						if rerr != nil {
+							err = rerr
+							break
+						}
+					}
+					_ = ptmx.SetReadDeadline(time.Time{})
+				}
+				if werr := conn.WriteFrame(ctx, proto.FData, pending); werr != nil {
 					return
 				}
 			}
 			if err != nil {
+				if os.IsTimeout(err) {
+					continue // coalescing window expired, keep reading
+				}
 				// tmux attach exited (session killed, etc.)
-				_ = proto.WriteFrame(conn, proto.FExit, []byte("session ended"))
+				_ = conn.WriteFrame(ctx, proto.FExit, []byte("session ended"))
 				return
 			}
 		}
@@ -234,7 +308,7 @@ func (s *Server) bridge(conn net.Conn, session string, cols, rows int) {
 	go func() {
 		defer func() { done <- struct{}{} }()
 		for {
-			t, payload, err := proto.ReadFrame(conn)
+			t, payload, err := conn.ReadFrame(ctx)
 			if err != nil {
 				return
 			}

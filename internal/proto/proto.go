@@ -98,11 +98,32 @@ func WriteFrame(w io.Writer, t FrameType, payload []byte) error {
 }
 
 func WriteJSON(w io.Writer, t FrameType, v any) error {
-	b, err := json.Marshal(v)
+	b, err := MarshalJSON(v)
 	if err != nil {
 		return err
 	}
 	return WriteFrame(w, t, b)
+}
+
+// MarshalJSON encodes v for a frame payload.
+func MarshalJSON(v any) ([]byte, error) {
+	return json.Marshal(v)
+}
+
+// UnmarshalJSONAccumulate decodes p, reading more chunks via next() until
+// the buffer is valid JSON. next returns the next same-type chunk.
+func UnmarshalJSONAccumulate(next func() ([]byte, error), p []byte, v any) error {
+	for !json.Valid(p) {
+		more, err := next()
+		if err != nil {
+			return err
+		}
+		p = append(p, more...)
+	}
+	if err := json.Unmarshal(p, v); err != nil {
+		return fmt.Errorf("protocol error: bad JSON: %w", err)
+	}
+	return nil
 }
 
 func ReadFrame(r io.Reader) (FrameType, []byte, error) {
@@ -129,19 +150,18 @@ func ReadJSON(r io.Reader, want FrameType, v any) error {
 		return fmt.Errorf("protocol error: got frame %02x, want %02x", byte(t), byte(want))
 	}
 	// A JSON value may be split across frames by the chunker; accumulate.
-	for t == want && !json.Valid(p) {
+	if err := UnmarshalJSONAccumulate(func() ([]byte, error) {
 		var more []byte
 		t, more, err = ReadFrame(r)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if t != want {
-			return fmt.Errorf("protocol error: split frame interrupted by %02x", byte(t))
+			return nil, fmt.Errorf("protocol error: split frame interrupted by %02x", byte(t))
 		}
-		p = append(p, more...)
-	}
-	if err := json.Unmarshal(p, v); err != nil {
-		return fmt.Errorf("protocol error: bad JSON: %w", err)
+		return more, nil
+	}, p, v); err != nil {
+		return err
 	}
 	return nil
 }

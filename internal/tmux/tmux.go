@@ -47,6 +47,11 @@ func (m Manager) New(session string, cols, rows int, workDir, binary string, arg
 	if err != nil {
 		return fmt.Errorf("tmux new-session: %v: %s", err, strings.TrimSpace(string(out)))
 	}
+	// Mouse wheel should scroll pane history, not send Up/Down keypresses
+	// to the harness. history-limit gives a decent scrollback buffer.
+	// Best-effort: a session without these is still usable.
+	_, _ = m.run("set-option", "-t", session, "mouse", "on")
+	_, _ = m.run("set-option", "-t", session, "history-limit", "50000")
 	return nil
 }
 
