@@ -114,3 +114,7 @@ muxy create desktop-remote pi-1 /root
 ```sh
 go vet ./... && go test ./...
 ```
+
+## License
+
+New license grants for original, owner-controlled material are under **MITNC Strict (Zenith Source-Available No-Claude License, v1.0)**. See [LICENSE](LICENSE). This is source-available, not open source. Prior grants and third-party licenses remain unaffected.
